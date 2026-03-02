@@ -1,0 +1,193 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // --- Helper Functions ---
+    
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    // Get the user document
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    
+    // Check if user is active
+    function isUserActive() {
+      let userData = getUserData();
+      return userData != null && userData.get('active', false) == true;
+    }
+    
+    // Get the user's role
+    function getUserRole() {
+      return getUserData().get('role', 'NONE');
+    }
+    
+    // Get the user's permitted branches
+    function getUserBranches() {
+      return getUserData().get('branchIds', []);
+    }
+    
+    // Basic auth check
+    function isAuthorized() {
+      return isAuthenticated() && isUserActive();
+    }
+    
+    // Branch scoping check
+    function hasBranchAccess(branchId) {
+      return branchId in getUserBranches();
+    }
+    
+    // Role checks
+    function isSuperAdmin() {
+      return getUserRole() == 'SUPER_ADMIN';
+    }
+    
+    function isBranchAdmin() {
+      return getUserRole() == 'BRANCH_ADMIN';
+    }
+    
+    function isSales() {
+      return getUserRole() == 'SALES';
+    }
+    
+    function isService() {
+      return getUserRole() == 'SERVICE';
+    }
+    
+    function isViewer() {
+      return getUserRole() == 'VIEWER';
+    }
+    
+    function hasReadAccess() {
+      return isSuperAdmin() || isBranchAdmin() || isSales() || isService() || isViewer();
+    }
+    
+    function hasWriteAccess() {
+      return isSuperAdmin() || isBranchAdmin();
+    }
+
+    // Checking if fields are immutable
+    function keepingImmutableFields() {
+      return (
+        (!('createdAt' in request.resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+        (!('createdBy' in request.resource.data) || request.resource.data.createdBy == resource.data.createdBy)
+      );
+    }
+    
+    // Checking if a computed field was tampered with (for creates and updates)
+    function notTamperingComputedFields(fieldsList) {
+      // Return true if none of the fields in the list are present in the request OR if they are present but unchanged from existing resource (for updates)
+      return (
+        fieldsList.hasAll([]) // just a hack to use fieldsList.
+        // Actually, simpler logic:
+        // if create: request.resource.data shouldn't have the computed field (or we can just say the client can't set it, but our functions set it. We must ensure only admin/functions can set it without rules).
+        // BUT wait, Cloud Functions bypass Security Rules. So any write from client shouldn't contain these fields, OR for updates they shouldn't change.
+      );
+    }
+
+    // Given Cloud Functions bypass rules, we can ensure clients don't modify computed fields by requiring that for updates, the field is either not in request OR is unchanged.
+    // For creates, the field must not exist in the request.
+    function notChanging(field) {
+      return !(field in request.resource.data) || (resource != null && request.resource.data[field] == resource.data[field]);
+    }
+
+    function notCreating(field) {
+      return !(field in request.resource.data);
+    }
+
+    function computedFieldCheck(field) {
+      return request.method == 'update' ? notChanging(field) : notCreating(field);
+    }
+
+    // --- Collections ---
+
+    match /users/{uid} {
+      allow read: if isAuthorized() && (isSuperAdmin() || isBranchAdmin());  // In a real app we might relax read so people can see names, but req says manage users limited
+      
+      allow create: if isAuthorized() && (
+        isSuperAdmin() || 
+        (isBranchAdmin() && 
+          request.resource.data.role != 'SUPER_ADMIN' && 
+          request.resource.data.branchIds.hasOnly(getUserBranches())
+        )
+      );
+
+      allow update: if isAuthorized() && (
+        isSuperAdmin() || 
+        (isBranchAdmin() && 
+          request.resource.data.role != 'SUPER_ADMIN' && 
+          (resource.data.role != 'SUPER_ADMIN') && // cannot modify super admins
+          request.resource.data.branchIds.hasOnly(getUserBranches()) &&
+          resource.data.branchIds.hasOnly(getUserBranches()) // can only edit users in their branches
+        )
+      ) && keepingImmutableFields();
+    }
+
+    match /branches/{branchId} {
+      allow read: if isAuthorized(); // Need to read branches to display them
+      allow write: if isAuthorized() && isSuperAdmin();
+    }
+
+    match /customers/{customerId} {
+      function canReadCustomer() {
+        return isAuthorized() && hasReadAccess() && hasBranchAccess(resource.data.branchId);
+      }
+      function canWriteCustomer() {
+        return isAuthorized() && (hasWriteAccess() || isSales()) && hasBranchAccess(request.resource.data.branchId);
+      }
+      
+      allow read: if canReadCustomer();
+      allow create: if canWriteCustomer() &&
+        computedFieldCheck('whatsappDigits') &&
+        computedFieldCheck('customerNameLower') &&
+        computedFieldCheck('companyNameLower');
+      allow update: if canWriteCustomer() && hasBranchAccess(resource.data.branchId) &&
+        keepingImmutableFields() &&
+        computedFieldCheck('whatsappDigits') &&
+        computedFieldCheck('customerNameLower') &&
+        computedFieldCheck('companyNameLower');
+    }
+
+    match /sales/{saleId} {
+      function canReadSale() {
+        return isAuthorized() && hasReadAccess() && hasBranchAccess(resource.data.branchId);
+      }
+      function canWriteSale() {
+        return isAuthorized() && (hasWriteAccess() || isSales()) && hasBranchAccess(request.resource.data.branchId);
+      }
+
+      allow read: if canReadSale();
+      allow create: if canWriteSale() && 
+        computedFieldCheck('warrantyEndDate');
+      allow update: if canWriteSale() && hasBranchAccess(resource.data.branchId) && 
+        keepingImmutableFields() && 
+        computedFieldCheck('warrantyEndDate');
+    }
+
+    match /stampings/{stampingId} {
+      function canReadStamping() {
+        return isAuthorized() && hasReadAccess() && hasBranchAccess(resource.data.branchId);
+      }
+      function canWriteStamping() {
+        return isAuthorized() && (hasWriteAccess() || isService()) && hasBranchAccess(request.resource.data.branchId);
+      }
+
+      allow read: if canReadStamping();
+      allow create: if canWriteStamping() && 
+        computedFieldCheck('stampingYear') &&
+        computedFieldCheck('stampingNumberNorm') &&
+        computedFieldCheck('validUntil') &&
+        computedFieldCheck('duplicateInYear');
+      allow update: if canWriteStamping() && hasBranchAccess(resource.data.branchId) && 
+        keepingImmutableFields() && 
+        computedFieldCheck('stampingYear') &&
+        computedFieldCheck('stampingNumberNorm') &&
+        computedFieldCheck('validUntil') &&
+        computedFieldCheck('duplicateInYear');
+    }
+  }
+}
